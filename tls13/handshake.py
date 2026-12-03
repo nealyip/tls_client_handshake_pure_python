@@ -4,7 +4,7 @@ TLS 1.3 handshake control plane (RFC 8446).
 Called by client.py after ServerHello is parsed and the negotiated version
 is confirmed to be TLS 1.3.  Responsibilities:
 
-  1. Compute ECDHE shared secret from the server's key_share.
+  1. Compute the (EC)DHE / hybrid shared secret from the server's key_share.
   2. Derive handshake traffic keys via HKDF key schedule.
   3. Decrypt and process: EncryptedExtensions, Certificate,
      CertificateVerify, server Finished.
@@ -30,11 +30,6 @@ def _wrap_record(ciphertext: bytes) -> bytes:
     return constants.CONTENT_TYPE_DATA + b'\x03\x03' + len(ciphertext).to_bytes(2, 'big') + ciphertext
 
 
-# Named-group IDs used in key_share
-_GROUP_X25519 = b'\x00\x1d'
-_GROUP_SECP256R1 = b'\x00\x17'
-_GROUP_SECP384R1 = b'\x00\x18'
-
 # TLS 1.3 handshake message types
 _MSG_ENCRYPTED_EXTENSIONS = b'\x08'
 _MSG_CERTIFICATE = b'\x0b'
@@ -53,15 +48,16 @@ class TLS13Handshake:
     cipher_suite_name : e.g. 'TLS_AES_128_GCM_SHA256'
     client_hello_bytes : raw ClientHello handshake message (type+len+body)
     server_hello_bytes : raw ServerHello handshake message (type+len+body)
-    ecdh_private_key   : X25519PrivateKey (or EC private key)
+    key_share_private  : private state for the server-selected group (tls13.key_share)
+    key_share_group_name : name of the selected group, for debug output
     server_key_share   : KeyShareExtension instance parsed from ServerHello
     client_random      : 32-byte client random (for SSLKEYLOGFILE)
     """
 
     def __init__(self, conn, host, cipher_suite_name,
                  client_hello_bytes, server_hello_bytes,
-                 ecdh_private_key, server_key_share,
-                 client_random, debug=True, ssl_key_logfile=None):
+                 key_share_private, server_key_share,
+                 client_random, debug=True, ssl_key_logfile=None, key_share_group_name=''):
         self.conn = conn
         self.host = host
         self.cipher_suite_name = cipher_suite_name
@@ -79,13 +75,19 @@ class TLS13Handshake:
         self._cli_app_seq = 0
 
         # Compute shared secret and derive handshake keys
-        server_pub = self._load_server_pub_key(server_key_share)
-        shared_secret = ecdh_private_key.exchange(server_pub)
+        shared_secret = key_share_private.exchange(server_key_share.server_public_key_bytes)
         transcript = client_hello_bytes + server_hello_bytes
         self.key_schedule.derive_handshake_secrets(shared_secret, transcript)
         self._transcript = transcript
 
-        self._dbg('ECDHE shared secret', _hex(shared_secret))
+        self._dbg('Key share group negotiated', key_share_group_name)
+        self._dbg(f'Server key_share ({len(server_key_share.server_public_key_bytes)} bytes)',
+                  _hex(server_key_share.server_public_key_bytes[:16]) + ':...')
+        mlkem_ss = getattr(key_share_private, 'mlkem_shared_secret', None)
+        if mlkem_ss is not None:
+            self._dbg('ML-KEM-768 shared secret', _hex(mlkem_ss))
+            self._dbg('X25519 shared secret', _hex(key_share_private.x25519_shared_secret))
+        self._dbg(f'Shared secret ({len(shared_secret)} bytes)', _hex(shared_secret))
         self._dbg('Server HS write key', _hex(self.key_schedule.keys['server_hs_write_key']))
         self._dbg('Client HS write key', _hex(self.key_schedule.keys['client_hs_write_key']))
 
@@ -324,28 +326,6 @@ class TLS13Handshake:
         ct = encrypt_record(k, iv, self._cli_app_seq, inner_content_type, data, self.cipher_suite_name)
         self._cli_app_seq += 1
         return _wrap_record(ct)
-
-    # ------------------------------------------------------------------
-    # Key loading
-    # ------------------------------------------------------------------
-
-    def _load_server_pub_key(self, server_key_share):
-        group = server_key_share.server_group
-        pub_bytes = server_key_share.server_public_key_bytes
-
-        if group == _GROUP_X25519:
-            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
-            return X25519PublicKey.from_public_bytes(pub_bytes)
-
-        if group == _GROUP_SECP256R1:
-            from cryptography.hazmat.primitives.asymmetric import ec
-            return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub_bytes)
-
-        if group == _GROUP_SECP384R1:
-            from cryptography.hazmat.primitives.asymmetric import ec
-            return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), pub_bytes)
-
-        raise ValueError(f'Unsupported key_share group: {group.hex()}')
 
     # ------------------------------------------------------------------
     # Debug

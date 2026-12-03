@@ -30,3 +30,9 @@ class SECP384R1(ECCurves):
 class X25519(ECCurves):
     code = b'\x00\x1d'
     name = 'x25519'
+
+
+class X25519MLKEM768(ECCurves):
+    """Post-quantum hybrid group (TLS 1.3 only, draft-ietf-tls-ecdhe-mlkem)."""
+    code = b'\x11\xec'
+    name = 'x25519mlkem768'

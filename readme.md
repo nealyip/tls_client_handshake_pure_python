@@ -5,14 +5,15 @@ Do not use this project in any production environment, it is just for education.
 # Supports #
 TLSv1.1, TLSv1.2, TLSv1.3  
 RSA, ECDHE-RSA, ECDHE-ECDSA key exchange (TLS 1.2)  
-X25519, SECP256R1, SECP384R1 key exchange (TLS 1.3)  
+X25519MLKEM768 (post-quantum hybrid) and X25519 key exchange (TLS 1.3)  
 AES-CBC, AES-GCM encryption  
 SSLKEYLOGFILE (both TLS 1.2 `CLIENT_RANDOM` and TLS 1.3 `CLIENT_TRAFFIC_SECRET_0` formats)
 
 # Requirements #
-Python 3.13 (tested)  
+Python 3.13 / 3.15 (tested)  
 pipenv  
-cryptography  
+cryptography >= 48 (ML-KEM-768 needs a build with OpenSSL >= 3.5, AWS-LC or BoringSSL;
+the PyPI wheels qualify. Without it X25519MLKEM768 is dropped with a warning.)  
 
 # Installation #
 *venv*
@@ -43,6 +44,7 @@ python index.py [-t VERSION] [-c CIPHER] <domain>
 |------|---------|-------------|
 | `-t`, `--tls` | `1.3` | Maximum TLS version to negotiate: `1.1` \| `1.2` \| `1.3` |
 | `-c`, `--cipher` | *(auto)* | Force a specific cipher suite name (e.g. `AES256-SHA`) |
+| `-g`, `--groups` | `x25519mlkem768,x25519` | TLS 1.3 key_share groups, comma separated, in preference order |
 
 The client advertises up to the requested version. The server picks the actual version.
 
@@ -58,6 +60,12 @@ python index.py www.facebook.com -t 1.2 -c AES256-SHA
 
 # Force TLS 1.1 (rejected by most modern servers)
 python index.py www.example.com -t 1.1
+
+# Classic X25519 only (no post-quantum key share)
+python index.py www.google.com -g x25519
+
+# Post-quantum hybrid only (servers without it reply HelloRetryRequest, which is not supported)
+python index.py www.google.com -g x25519mlkem768
 ```
 
 Batch mode (read hosts from stdin):
@@ -88,13 +96,14 @@ Client                                           Server
 ──────                                           ──────
 ClientHello
   + supported_versions: [TLS 1.3, TLS 1.2]
-  + key_share: x25519 public key
+  + supported_groups: [X25519MLKEM768, x25519, secp256r1, secp384r1]
+  + key_share: X25519MLKEM768 (1216 B), x25519 (32 B)
   + signature_algorithms
   + psk_key_exchange_modes
                               ────────────────►
                                                 ServerHello
                                                   + supported_versions: TLS 1.3
-                                                  + key_share: x25519 public key
+                                                  + key_share: the one group it picked
                               ◄────────────────
                               ── derive handshake keys (HKDF) ──
                                                 {EncryptedExtensions}
@@ -115,7 +124,7 @@ ClientHello
                             │
                    Derive-Secret("derived", "")
                             │
-ECDHE ──► HKDF-Extract ──► Handshake Secret
+(EC)DHE ─► HKDF-Extract ──► Handshake Secret
                             ├── Derive-Secret("c hs traffic", CH..SH) → client_hs_key
                             └── Derive-Secret("s hs traffic", CH..SH) → server_hs_key
                             │
@@ -125,6 +134,19 @@ ECDHE ──► HKDF-Extract ──► Handshake Secret
                             ├── Derive-Secret("c ap traffic", CH..SF) → client_app_key
                             └── Derive-Secret("s ap traffic", CH..SF) → server_app_key
 ```
+
+### X25519MLKEM768 hybrid key exchange (draft-ietf-tls-ecdhe-mlkem) #
+Group `0x11EC` combines ML-KEM-768 (FIPS 203, post-quantum) with X25519, so the
+connection stays secure as long as either one holds. For this group the ML-KEM part comes first:
+```
+client key_share = ML-KEM-768 encapsulation key (1184 B) || X25519 public key (32 B)   = 1216 B
+server key_share = ML-KEM-768 ciphertext       (1088 B) || X25519 public key (32 B)   = 1120 B
+shared secret    = ML-KEM-768 decapsulate(ct)    (32 B) || X25519(client, server) (32 B) = 64 B
+```
+The 64-byte shared secret goes into the key schedule in place of the ECDHE secret; nothing else
+changes. The client sends both an X25519MLKEM768 and an X25519 share, so servers without
+post-quantum support still pick X25519 without a HelloRetryRequest round trip.
+Code: `tls13/key_share.py`.
 
 # RSA key exchange algorithm (TLS 1.2) #
 When RSA is used for server authentication and key exchange, a 48-byte pre_master_secret  
@@ -158,6 +180,7 @@ tls13/
   key_schedule.py         — HKDF-based key derivation (RFC 8446 §7.1)
   record.py               — TLS 1.3 record layer encryption/decryption
   handshake.py            — TLS 1.3 handshake control plane
+  key_share.py            — key_share groups: X25519, X25519MLKEM768 (hybrid)
 tls.py                    — TLS version objects (1.0 – 1.3)
 cipher_suites.py          — Cipher suite registry and key material derivation (TLS 1.2)
 extensions.py             — TLS extensions (SNI, ALPN, key_share, supported_versions, …)
@@ -166,7 +189,7 @@ encryption_algorithms.py  — AES-CBC, AES-GCM (TLS 1.2)
 certificates.py           — Certificate parsing and hostname validation
 signature_algorithms.py   — RSA-PKCS1, RSA-PSS, ECDSA signature verification
 prf.py                    — TLS 1.2 PRF (HMAC-based)
-ec_curves.py              — Elliptic curve definitions (X25519, P-256, P-384)
+ec_curves.py              — Named group definitions (X25519, P-256, P-384, X25519MLKEM768)
 packer.py / reader.py     — TLS record pack/unpack helpers
 ```
 

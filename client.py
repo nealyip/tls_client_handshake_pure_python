@@ -1,4 +1,5 @@
 import collections
+import hashlib
 import os
 import socket
 from datetime import datetime
@@ -17,6 +18,9 @@ from cryptography.hazmat.primitives.hashes import SHA256
 # TLS 1.3 cipher suite IDs (prepended to ClientHello when advertising TLS 1.3)
 _TLS13_CIPHER_IDS = [b'\x13\x01', b'\x13\x02', b'\x13\x03']  # AES128, AES256, CHACHA20
 
+# RFC 8446 §4.1.3: a HelloRetryRequest is a ServerHello whose random is SHA-256("HelloRetryRequest")
+_HELLO_RETRY_REQUEST_RANDOM = hashlib.sha256(b'HelloRetryRequest').digest()  # CF21AD74...8339C
+
 
 def print_hex(b):
     return ':'.join('{:02X}'.format(a) for a in b)
@@ -34,7 +38,7 @@ def log(fun):
 
 class Client:
     def __init__(self, host, port, tls_version, ciphers, *, extensions=None, match_hostname=True,
-                 debug=True, ssl_key_logfile=None):
+                 debug=True, ssl_key_logfile=None, key_share_groups=None):
         self.host = host
         self.port = port
         self.tls_version = tls_version
@@ -60,7 +64,12 @@ class Client:
         self.is_server_key_exchange = None
 
         # TLS 1.3 state (set during client_hello / server_hello)
-        self._ecdh_private_key = None
+        # key_share groups to offer (tls13.key_share.NamedGroup classes, preference order)
+        if key_share_groups is None:
+            from tls13.key_share import X25519Group
+            key_share_groups = [X25519Group]
+        self.key_share_groups = list(key_share_groups)
+        self._key_share_privates = {}      # group code -> private state from group.generate()
         self.tls13 = None                  # TLS13Handshake instance if 1.3 is negotiated
         self.negotiated_version = None
 
@@ -108,13 +117,11 @@ class Client:
 
         # Build extension list
         if advertise_tls13:
-            from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-            self._ecdh_private_key = X25519PrivateKey.generate()
-            pub_bytes = self._ecdh_private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            self._key_share_privates = {g.code: g.generate() for g in self.key_share_groups}
+            key_shares = [(code, priv.key_exchange) for code, priv in self._key_share_privates.items()]
 
             extra_exts = [
-                KeyShareExtension([(b'\x00\x1d', pub_bytes)]),  # x25519
+                KeyShareExtension(key_shares),
                 PskKeyExchangeModesExtension(),
             ]
             all_exts = list(self.extensions or []) + extra_exts
@@ -149,7 +156,9 @@ class Client:
         self.debug_print('Cipher suite suggested',
                          '{}'.format(', '.join(c['openssl_name'] for c in self.ciphers)))
         if advertise_tls13:
-            self.debug_print('TLS 1.3', 'advertised (key_share: x25519)')
+            self.debug_print('TLS 1.3', 'advertised (key_share: {})'.format(', '.join(
+                '{} [{} bytes]'.format(g.name, len(self._key_share_privates[g.code].key_exchange))
+                for g in self.key_share_groups)))
 
     @log
     def server_hello(self):
@@ -196,6 +205,19 @@ class Client:
             if server_key_share is None:
                 raise ValueError('TLS 1.3 ServerHello missing key_share extension')
 
+            from tls13 import key_share
+            # HelloRetryRequest's key_share holds only the selected NamedGroup (2 bytes)
+            selected_group = server_key_share.server_group
+            group = key_share.get_by_code(selected_group)
+            group_name = group.name if group else '0x' + selected_group.hex()
+            if self.server_random == _HELLO_RETRY_REQUEST_RANDOM:
+                raise NotImplementedError(
+                    f'Server sent HelloRetryRequest asking for group {group_name}; '
+                    f'HelloRetryRequest is not supported. Offer that group with -g/--groups.')
+            key_share_private = self._key_share_privates.get(selected_group)
+            if key_share_private is None:
+                raise ValueError(f'Server selected key_share group {group_name}, which we did not offer')
+
             cipher_id = '0x{:04X}'.format(int.from_bytes(server_cipher_suite_bytes, 'big'))
             cipher_name = next(
                 (k for k, v in CIPHER_SUITES.items() if v['id'] == cipher_id), None
@@ -210,7 +232,8 @@ class Client:
                 cipher_suite_name=cipher_name,
                 client_hello_bytes=self.messages[0],
                 server_hello_bytes=raw_server_hello,
-                ecdh_private_key=self._ecdh_private_key,
+                key_share_private=key_share_private,
+                key_share_group_name=group_name,
                 server_key_share=server_key_share,
                 client_random=self.client_random,
                 debug=self.debug,
